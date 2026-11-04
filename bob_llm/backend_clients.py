@@ -68,6 +68,8 @@ class OpenAICompatibleClient:
         self.frequency_penalty = frequency_penalty
         self.timeout = timeout
         self.response_format = response_format
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
 
     def _build_payload(
         self,
@@ -152,7 +154,7 @@ class OpenAICompatibleClient:
             history, tools=tools, tool_choice=tool_choice, stream=False)
 
         try:
-            response = requests.post(
+            response = self.session.post(
                 self.api_url,
                 headers=self.headers,
                 json=payload,
@@ -178,7 +180,7 @@ class OpenAICompatibleClient:
             history, tools=tools, tool_choice=tool_choice, stream=True)
 
         try:
-            response = requests.post(
+            response = self.session.post(
                 self.api_url,
                 headers=self.headers,
                 json=payload,
