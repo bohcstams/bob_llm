@@ -16,6 +16,8 @@ import json
 from typing import Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 class OpenAICompatibleClient:
@@ -69,6 +71,16 @@ class OpenAICompatibleClient:
         self.timeout = timeout
         self.response_format = response_format
         self.session = requests.Session()
+        retry_strategy = Retry(
+            total=2,
+            backoff_factor=0.4,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=['POST'],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        self.session.mount('https://', adapter)
+        self.session.mount('http://', adapter)
         self.session.headers.update(self.headers)
 
     def _build_payload(
