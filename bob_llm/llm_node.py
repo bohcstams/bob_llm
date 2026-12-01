@@ -86,6 +86,7 @@ class LLMNode(Node):
     def __init__(self):
         super().__init__('llm')
         self.llm_client = None
+        self.fallback_llm_client = None
 
         # Synchronize logging level with ROS logger verbosity for library output.
         logging.basicConfig(
@@ -231,6 +232,26 @@ class LLMNode(Node):
             'skill_dir', 'LLM_SKILL_DIR', default_skill_dir,
             ParameterType.PARAMETER_STRING,
             'Directory where skills are stored.')
+
+        self._declare_param(
+            'fallback_api_url', 'LLM_FALLBACK_API_URL', '',
+            ParameterType.PARAMETER_STRING,
+            'Optional fallback LLM base URL (e.g., local Ollama) used when primary fails.')
+
+        self._declare_param(
+            'fallback_api_key', 'LLM_FALLBACK_API_KEY', 'no_key',
+            ParameterType.PARAMETER_STRING,
+            'Optional API key for the fallback LLM backend.')
+
+        self._declare_param(
+            'fallback_api_model', 'LLM_FALLBACK_API_MODEL', '',
+            ParameterType.PARAMETER_STRING,
+            'Optional model name for the fallback LLM backend.')
+
+        self._declare_param(
+            'fallback_api_timeout', 'LLM_FALLBACK_API_TIMEOUT', 60.0,
+            ParameterType.PARAMETER_DOUBLE,
+            'Timeout in seconds for fallback LLM API requests.')
 
         # Cloak API Key: Read from parameter, store in private variable, and clear parameter.
         self._api_key = self.get_parameter('api_key').value
@@ -409,6 +430,27 @@ class LLMNode(Node):
                 timeout=self.get_parameter('api_timeout').value,
                 response_format=response_format
             )
+
+            fallback_url = self.get_parameter('fallback_api_url').value
+            fallback_model = self.get_parameter('fallback_api_model').value
+            if fallback_url and fallback_model:
+                self.fallback_llm_client = OpenAICompatibleClient(
+                    api_url=fallback_url,
+                    api_key=self.get_parameter('fallback_api_key').value,
+                    model=fallback_model,
+                    logger=self.get_logger(),
+                    temperature=self.get_parameter('temperature').value,
+                    top_p=self.get_parameter('top_p').value,
+                    max_tokens=self.get_parameter('max_tokens').value,
+                    stop=stop,
+                    presence_penalty=self.get_parameter('presence_penalty').value,
+                    frequency_penalty=self.get_parameter('frequency_penalty').value,
+                    timeout=self.get_parameter('fallback_api_timeout').value,
+                    response_format=response_format
+                )
+                self.get_logger().info(
+                    f'Configured fallback LLM at {fallback_url} with model {fallback_model}'
+                )
         else:
             self.get_logger().error(f'Unsupported API type: {api_type}')
 
@@ -848,6 +890,17 @@ class LLMNode(Node):
             self.tools if self.tools else None,
             tool_choice=tool_choice
         )
+
+        if not success and self.fallback_llm_client is not None:
+            self.get_logger().warn(
+                'Primary LLM request failed; falling back to local LLM '
+                f'({self.fallback_llm_client.model})...'
+            )
+            success, response_message = self.fallback_llm_client.process_prompt(
+                self.chat_history,
+                self.tools if self.tools else None,
+                tool_choice=tool_choice
+            )
 
         if not success:
             self.get_logger().error(f'LLM request error: {response_message}')
