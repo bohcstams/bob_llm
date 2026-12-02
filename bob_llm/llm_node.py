@@ -781,16 +781,57 @@ class LLMNode(Node):
 
         Returns (resp, reasoning, tools).
         """
+        clients = [self.llm_client]
+        if self.fallback_llm_client is not None:
+            clients.append(self.fallback_llm_client)
+
         full_response = ''
         full_reasoning = ''
-        tool_calls_chunks = {}  # index -> {id, name, arguments_str}
+        tool_calls_chunks = {}
 
+        for client_idx, client in enumerate(clients):
+            if client_idx > 0:
+                self.get_logger().warn(
+                    'Primary LLM stream failed; falling back to local LLM '
+                    f'({client.model})...'
+                )
+            full_response, full_reasoning, tool_calls_chunks, succeeded = (
+                self._stream_with_client(client, tool_choice)
+            )
+            if self._cancel_requested:
+                return None, None, None
+            if succeeded or full_response or full_reasoning or tool_calls_chunks:
+                break
+
+        tool_calls = []
+        for idx in sorted(tool_calls_chunks.keys()):
+            tc = tool_calls_chunks[idx]
+            tool_calls.append({
+                'id': tc['id'],
+                'type': 'function',
+                'function': {
+                    'name': tc['name'],
+                    'arguments': tc['args']
+                }
+            })
+
+        if self._stream_buffer:
+            self.pub_stream.publish(String(data=self._stream_buffer))
+            self._stream_buffer = ''
+
+        return full_response, full_reasoning, tool_calls
+
+    def _stream_with_client(self, client, tool_choice, max_retries=3):
+        """Consume a streaming client with retries. Returns (resp, reasoning, tool_chunks, ok)."""
+        full_response = ''
+        full_reasoning = ''
+        tool_calls_chunks = {}
         retry_count = 0
-        max_retries = 3  # Increased for better initial connection robustness
 
         while retry_count <= max_retries:
+            retry_stream = False
             try:
-                async_stream = self.llm_client.process_prompt_stream(
+                async_stream = client.process_prompt_stream(
                     self.chat_history,
                     tools=self.tools if self.tools else None,
                     tool_choice=tool_choice
@@ -798,7 +839,7 @@ class LLMNode(Node):
 
                 for chunk in async_stream:
                     if self._cancel_requested:
-                        return None, None, None
+                        return None, None, {}, False
 
                     if isinstance(chunk, dict):
                         content = chunk.get('content')
@@ -812,8 +853,6 @@ class LLMNode(Node):
                             full_response += content
                             self._stream_buffer += content
 
-                            # Publish if we hit a boundary (space, punctuation, newline)
-                            # or buffer gets too long (e.g. 15 chars)
                             if any(c in content for c in ' \t\n.,!?;:') or \
                                     len(self._stream_buffer) > 15:
                                 self.pub_stream.publish(String(data=self._stream_buffer))
@@ -836,52 +875,35 @@ class LLMNode(Node):
 
                     elif isinstance(chunk, str):
                         if chunk.startswith('[ERROR:'):
-                            # If we haven't received anything yet, we can retry
-                            should_retry = not full_response and not full_reasoning \
-                                and retry_count < max_retries
-                            if should_retry:
+                            can_retry = not full_response and not full_reasoning \
+                                and not tool_calls_chunks
+                            if can_retry and retry_count < max_retries:
                                 self.get_logger().warn(
                                     f'Stream error, retrying ({retry_count + 1}/{max_retries})...')
+                                retry_stream = True
                                 break
                             self.get_logger().error(chunk)
-                            # Append error to response if it's already mid-stream
                             if full_response:
                                 full_response += f'\n\n{chunk}'
+                                return full_response, full_reasoning, tool_calls_chunks, False
+                            return full_response, full_reasoning, tool_calls_chunks, False
                         else:
                             full_response += chunk
                             self.pub_stream.publish(String(data=chunk))
 
-                # Success or non-retriable error
-                break
+                if not retry_stream:
+                    return full_response, full_reasoning, tool_calls_chunks, True
 
             except Exception as e:
                 self.get_logger().error(f'Critical stream processing error: {e}')
                 if not full_response and not full_reasoning and retry_count < max_retries:
-                    retry_count += 1
-                    continue
-                break
+                    retry_stream = True
+                else:
+                    return full_response, full_reasoning, tool_calls_chunks, False
             finally:
                 retry_count += 1
 
-        # Convert chunks to standard tool_calls format
-        tool_calls = []
-        for idx in sorted(tool_calls_chunks.keys()):
-            tc = tool_calls_chunks[idx]
-            tool_calls.append({
-                'id': tc['id'],
-                'type': 'function',
-                'function': {
-                    'name': tc['name'],
-                    'arguments': tc['args']
-                }
-            })
-
-        # Final flush of stream buffer
-        if self._stream_buffer:
-            self.pub_stream.publish(String(data=self._stream_buffer))
-            self._stream_buffer = ''
-
-        return full_response, full_reasoning, tool_calls
+        return full_response, full_reasoning, tool_calls_chunks, False
 
     def _generate_sync(self, tool_choice):
         """Process LLM generation in synchronous mode. Returns (resp, reasoning, tools)."""
